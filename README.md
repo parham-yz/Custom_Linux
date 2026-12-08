@@ -110,6 +110,16 @@ Press `Super+Ctrl+Shift+H`, or choose **OMA › Hermes assistant**. Email and ca
 connections can be configured later. See [HERMES_ASSISTANT.md](HERMES_ASSISTANT.md)
 for installation, controls, privacy, and verification.
 
+## Sleep and battery
+
+Closing the lid suspends the laptop unless an external display is connected.
+Hermes is an ordinary application and cannot keep the laptop awake: its former
+keep-awake service is disabled and masked. `obsidian-sleep-report` shows the
+drain of each suspend, lid closures that did not suspend, and any lock blocking
+sleep now. See
+[POWER_MANAGEMENT.md](POWER_MANAGEMENT.md) for the cause of the earlier
+overnight drain and the Asahi suspend floor of about 0.9 W.
+
 ## Native AI coding agent
 
 This desktop now includes an Omarchy 4-style native agent layer. It has a default

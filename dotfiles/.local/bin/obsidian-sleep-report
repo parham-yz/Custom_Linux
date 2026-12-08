@@ -1,0 +1,188 @@
+#!/usr/bin/env python3
+"""Report battery drain while suspended, lid closures that did not suspend, and live sleep blockers.
+
+Reads only: the journal (systemd-sleep and systemd-logind messages), UPower's battery history in
+/var/lib/upower, the battery's sysfs node and logind's inhibitor list. It changes nothing.
+"""
+import argparse
+from datetime import datetime
+import json
+import os
+from pathlib import Path
+import subprocess
+
+UPOWER_DIR = Path(os.environ.get('OBSIDIAN_UPOWER_DIR', '/var/lib/upower'))
+BATTERY = Path(os.environ.get('OBSIDIAN_BATTERY_PATH', '/sys/class/power_supply/macsmc-battery'))
+VALID_SINCE = 1577836800  # 2020-01-01. After the battery runs flat the clock restarts at 1970.
+MESSAGES = {
+    "Performing sleep operation 'suspend'...": 'sleep',
+    "System returned from sleep operation 'suspend'.": 'wake',
+    'Lid closed.': 'lid-closed',
+    'Lid opened.': 'lid-opened',
+}
+SUSPEND_WITHIN = 90  # seconds between lid close and suspend that still count as "suspended at once"
+FLOOR_WATTS = 0.9    # measured s2idle floor of an M2 Air on current Asahi kernels
+
+
+def journal_events(days):
+    """``(time, kind, boot)`` tuples, oldest first."""
+    out = subprocess.run(
+        ['journalctl', '--no-pager', '-q', '-o', 'json', f'--since=-{days}d',
+         '-t', 'systemd-sleep', '-t', 'systemd-logind', '--output-fields=MESSAGE,_BOOT_ID'],
+        capture_output=True, text=True, check=False).stdout
+    events = []
+    for line in out.splitlines():
+        try:
+            entry = json.loads(line)
+            when = int(entry['__REALTIME_TIMESTAMP']) / 1e6
+        except (ValueError, KeyError):
+            continue
+        kind = MESSAGES.get(entry.get('MESSAGE')) if isinstance(entry.get('MESSAGE'), str) else None
+        if kind and when >= VALID_SINCE:
+            events.append((when, kind, entry.get('_BOOT_ID')))
+    return events
+
+
+def intervals(events):
+    """Split events into suspends ``(start, end or None)`` and awake lid closures ``(start, end)``."""
+    sleeps, awake_closed = [], []
+    asleep_since = lid_closed_at = boot = None
+    for when, kind, event_boot in events:
+        if event_boot != boot:
+            if asleep_since is not None:
+                sleeps.append((asleep_since, None))  # the boot ended while suspended
+            asleep_since = lid_closed_at = None
+            boot = event_boot
+        if kind == 'sleep':
+            if lid_closed_at is not None and when - lid_closed_at > SUSPEND_WITHIN:
+                awake_closed.append((lid_closed_at, when))
+            lid_closed_at = None
+            asleep_since = when
+        elif kind == 'wake' and asleep_since is not None:
+            sleeps.append((asleep_since, when))
+            asleep_since = None
+        elif kind == 'lid-closed' and asleep_since is None:
+            lid_closed_at = when
+        elif kind == 'lid-opened' and asleep_since is None and lid_closed_at is not None:
+            if when - lid_closed_at > SUSPEND_WITHIN:
+                awake_closed.append((lid_closed_at, when))
+            lid_closed_at = None
+    if asleep_since is not None:
+        sleeps.append((asleep_since, None))
+    return sleeps, awake_closed
+
+
+def read_history(kind):
+    """UPower history for the internal battery: ``[(time, value, state)]``."""
+    try:
+        model = (BATTERY / 'model_name').read_text().strip()
+        serial = (BATTERY / 'serial_number').read_text().strip()
+        files = sorted(UPOWER_DIR.glob(f'history-{kind}-{model}-*{serial}.dat'))
+    except OSError:
+        files = []
+    rows = []
+    for path in files[:1]:
+        try:
+            lines = path.read_text().splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            parts = line.split()
+            try:
+                rows.append((int(parts[0]), float(parts[1]), parts[2]))
+            except (IndexError, ValueError):
+                continue
+    return rows
+
+
+def charge_across(history, start, end, settle=600):
+    """Charge before ``start`` and after ``end``, or None when either side is unknown or on AC."""
+    before = [row for row in history if row[0] <= start]
+    if not before or before[-1][2] != 'discharging':
+        return None
+    after = [row for row in history if end <= row[0] <= end + settle]
+    if after and after[0][2] not in ('discharging', 'unknown'):
+        return None
+    # UPower records only changes, so no entry soon after waking means no change.
+    return before[-1][1], after[0][1] if after else before[-1][1]
+
+
+def mean_watts(rate_history, start, end):
+    values = [value for when, value, state in rate_history if start <= when <= end and state == 'discharging']
+    return sum(values) / len(values) if values else None
+
+
+def stamp(when):
+    return datetime.fromtimestamp(when).strftime('%b %d %H:%M')
+
+
+def span(seconds):
+    return f'{seconds / 3600:5.1f} h' if seconds >= 3600 else f'{seconds / 60:4.0f} min'
+
+
+def live_blockers():
+    """Block-mode locks that stop sleep or a lid close right now."""
+    out = subprocess.run(
+        ['busctl', '--system', '--json=short', 'call', 'org.freedesktop.login1', '/org/freedesktop/login1',
+         'org.freedesktop.login1.Manager', 'ListInhibitors'], capture_output=True, text=True, check=False).stdout
+    try:
+        locks = json.loads(out)['data'][0]
+    except (ValueError, KeyError, IndexError, TypeError):
+        return None
+    return [(who, what, why) for what, who, why, mode, *_ in locks
+            if mode == 'block' and {'sleep', 'handle-lid-switch'} & set(what.split(':'))]
+
+
+def report(days, events, charge, rate, energy_full_wh, blockers):
+    lines = []
+    sleeps, awake_closed = intervals(events)
+    lines.append(f'Suspended on battery, last {days} days (expected floor about {FLOOR_WATTS} W, ~2 %/h):')
+    shown = 0
+    for start, end in sleeps:
+        if end is None:
+            lines.append(f'  {stamp(start)}  suspended and never woke in that boot (battery ran flat or crash)')
+            shown += 1
+            continue
+        hours = (end - start) / 3600
+        levels = charge_across(charge, start, end)
+        if hours < 1 or levels is None:
+            continue
+        drop = levels[0] - levels[1]
+        watts = drop / 100 * energy_full_wh / hours if energy_full_wh else None
+        verdict = '' if watts is None or watts <= FLOOR_WATTS * 1.5 else '  <- above the usual floor'
+        lines.append(f'  {stamp(start)} -> {stamp(end)}  {span(end - start)}  {levels[0]:3.0f}% -> {levels[1]:3.0f}%  '
+                     f'{drop / hours:4.1f} %/h' + (f'  ~{watts:.2f} W' if watts is not None else '') + verdict)
+        shown += 1
+    if not shown:
+        lines.append('  none longer than an hour on battery with recorded charge')
+    lines.append('Lid closed but the laptop stayed awake:')
+    for start, end in awake_closed:
+        watts = mean_watts(rate, start, end)
+        lines.append(f'  {stamp(start)} -> {stamp(end)}  {span(end - start)}'
+                     + (f'  averaging {watts:.1f} W on battery' if watts else '  (on AC or no battery data)'))
+    if not awake_closed:
+        lines.append('  none')
+    if blockers is None:
+        lines.append('Current sleep blockers: unknown (logind did not answer)')
+    elif blockers:
+        lines.append('Current sleep blockers (a closed lid or idle timer may not suspend):')
+        lines.extend(f'  {who}: {what} ({why})' for who, what, why in blockers)
+    else:
+        lines.append('Current sleep blockers: none')
+    return '\n'.join(lines)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.split('\n', 1)[0])
+    parser.add_argument('--days', type=int, default=14)
+    args = parser.parse_args()
+    try:
+        energy_full_wh = int((BATTERY / 'energy_full').read_text()) / 1e6
+    except (OSError, ValueError):
+        energy_full_wh = None
+    print(report(args.days, journal_events(args.days), read_history('charge'), read_history('rate'),
+                 energy_full_wh, live_blockers()))
+
+
+if __name__ == '__main__':
+    main()
