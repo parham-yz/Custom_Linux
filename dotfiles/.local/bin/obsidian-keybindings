@@ -62,7 +62,7 @@ SUPER + SHIFT + SPACE            Toggle top bar
 SUPER + SHIFT + BACKSPACE        Toggle window gaps
 SUPER + CTRL + I                 Toggle idle / sleep prevention
 SUPER + CTRL + N                 Toggle 4000 K night light
-SUPER + CTRL + P                 Toggle power-saver / balanced profile
+SUPER + CTRL + P                 Switch power mode: Efficient / Full power
 SUPER + COMMA                    Dismiss latest notification
 SUPER + SHIFT + COMMA            Dismiss all notifications
 SUPER + CTRL + COMMA             Toggle notification silence

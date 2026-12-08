@@ -5,7 +5,20 @@ state_root="${XDG_STATE_HOME:-$HOME/.local/state}/obsidian-ember"
 daemon_pid="$state_root/idle-daemon.pid"
 inhibit_pid="$state_root/toggles/inhibit.pid"
 ac_path="${OBSIDIAN_AC_ONLINE_PATH:-/sys/class/power_supply/macsmc-ac/online}"
+power_mode_file="$state_root/power/mode"
+backlight_device="${OBSIDIAN_BACKLIGHT_DEVICE:-apple-panel-bl}"
+dim_saved="${XDG_RUNTIME_DIR:-/tmp}/obsidian-idle/dim-saved-brightness"
+dim_percent=3
 mkdir -p "$state_root"
+
+# Written by obsidian-power: "efficient" (battery default) or "full" (AC default).
+efficient_mode() {
+  [[ -r "$power_mode_file" && "$(<"$power_mode_file")" == efficient ]]
+}
+
+auto_brightness_pause() {
+  "$HOME/.local/bin/obsidian-auto-brightness" pause "$1" >/dev/null 2>&1 || true
+}
 
 daemon_running() {
   local pid command_line
@@ -51,6 +64,36 @@ screen_off() {
 
 screen_on() {
   "$HOME/.local/bin/obsidian-hyprctl" dispatch dpms on >/dev/null 2>&1 || true
+  screen_undim
+}
+
+# Efficient mode warns before the screen turns off by dropping it to 3%. The previous
+# level is saved and restored on any input; automatic brightness is paused meanwhile
+# so it does not brighten the screen back.
+screen_dim() {
+  local raw max
+  inhibited && return 0
+  media_playing && return 0
+  [[ -f "$dim_saved" ]] && return 0
+  raw="$(brightnessctl -d "$backlight_device" get 2>/dev/null)" || return 0
+  max="$(brightnessctl -d "$backlight_device" max 2>/dev/null)" || return 0
+  [[ "$raw" =~ ^[0-9]+$ && "$max" =~ ^[0-9]+$ ]] || return 0
+  ((raw * 100 > max * dim_percent)) || return 0
+  mkdir -p "${dim_saved%/*}"
+  printf '%s\n' "$raw" > "$dim_saved"
+  auto_brightness_pause 86400
+  brightnessctl -q -d "$backlight_device" set "${dim_percent}%" || true
+}
+
+screen_undim() {
+  local raw
+  [[ -f "$dim_saved" ]] || return 0
+  raw="$(<"$dim_saved")"
+  rm -f "$dim_saved"
+  if [[ "$raw" =~ ^[0-9]+$ ]]; then
+    brightnessctl -q -d "$backlight_device" set "$raw" || true
+  fi
+  auto_brightness_pause 0
 }
 
 suspend_system() {
@@ -67,19 +110,30 @@ suspend_system() {
 }
 
 daemon() {
-  local self="$0" screen_seconds=300 sleep_seconds=1200
+  local self="$0" screen_seconds=300 sleep_seconds=10800
+  local -a dim=()
+  # Suspend timing follows the power source; the dim step and its screen-off time follow
+  # the mode (Efficient: dim at 2 min, off at 3 min).
   if [[ -r "$ac_path" && "$(<"$ac_path")" == 0 ]]; then
     screen_seconds=120
     sleep_seconds=600
+  fi
+  if efficient_mode; then
+    screen_seconds=180
+    dim=(timeout 120 "$self dim" resume "$self undim")
   fi
   if daemon_running && [[ "$(<"$daemon_pid")" != "$$" ]]; then
     exit 0
   fi
   printf '%s\n' "$$" > "$daemon_pid"
   trap 'rm -f "$daemon_pid"' EXIT
+  # A restart (mode or charger change) while dimmed or blanked must not leave the
+  # screen dim or off with no resume handler to bring it back.
+  screen_on
   swayidle -w \
     timeout 60 'obsidian-keyboard-light idle' \
       resume 'obsidian-keyboard-light active' \
+    "${dim[@]}" \
     timeout "$screen_seconds" "$self screen-off" \
       resume "$self screen-on" \
     timeout "$sleep_seconds" "$self suspend" \
@@ -92,6 +146,8 @@ case "${1:-daemon}" in
   status) daemon_running ;;
   screen-off) screen_off ;;
   screen-on) screen_on ;;
+  dim) screen_dim ;;
+  undim) screen_undim ;;
   suspend) suspend_system ;;
-  *) printf 'Usage: obsidian-idle-action {daemon|status|screen-off|screen-on|suspend}\n' >&2; exit 2 ;;
+  *) printf 'Usage: obsidian-idle-action {daemon|status|screen-off|screen-on|dim|undim|suspend}\n' >&2; exit 2 ;;
 esac

@@ -135,7 +135,8 @@ toggle_menu() {
     "󰃠  Automatic brightness    $(jq -r .brightness <<<"$status")" \
     "󰌌  Keyboard lighting       $(jq -r .keyboard <<<"$status")" \
     "󰒲  Keep awake              $(jq -r .awake <<<"$status")" \
-    "󰾅  Power saver             $(jq -r .power <<<"$status")" \
+    "󰾅  Power mode              $(jq -r .power <<<"$status")" \
+    "󰂄  Charge to full          $(jq -r .chargefull <<<"$status")" \
     "󰖔  Night light             $(jq -r .nightlight <<<"$status")" \
     "󰂛  Do not disturb          $(jq -r .dnd <<<"$status")" \
     '󰍜  Top bar' \
@@ -145,7 +146,8 @@ toggle_menu() {
     *Automatic*) obsidian-toggle autobrightness ;;
     *Keyboard\ lighting*) obsidian-keyboard-light toggle ;;
     *Keep\ awake*) obsidian-toggle idle ;;
-    *Power*) obsidian-power menu ;;
+    *Charge\ to\ full*) obsidian-power charge-full toggle ;;
+    *Power\ mode*) obsidian-power toggle ;;
     *Night*) obsidian-toggle nightlight ;;
     *Do\ not\ disturb*) obsidian-toggle notifications ;;
     *Top\ bar) obsidian-toggle bar ;;

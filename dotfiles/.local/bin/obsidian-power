@@ -6,14 +6,96 @@ mode_file="$state_dir/mode"
 daemon_pid="$state_dir/daemon.pid"
 bluetooth_marker="$state_dir/bluetooth-blocked"
 ac_path="${OBSIDIAN_AC_ONLINE_PATH:-/sys/class/power_supply/macsmc-ac/online}"
+charge_limit_path="${OBSIDIAN_CHARGE_LIMIT_PATH:-/sys/class/power_supply/macsmc-battery/charge_control_end_threshold}"
+charge_full_flag="$state_dir/charge-full"
+cpu_root="${OBSIDIAN_CPU_ROOT:-/sys/devices/system/cpu}"
 backlight_device="${OBSIDIAN_BACKLIGHT_DEVICE:-apple-panel-bl}"
 profile_bus="net.hadess.PowerProfiles"
 profile_object="/net/hadess/PowerProfiles"
 profile_interface="net.hadess.PowerProfiles"
+# User services that never need the performance cores. On battery they are pinned to the
+# efficiency cores, as macOS does with background work. Speech-to-text, audio and the
+# desktop portals that draw dialogs stay on every core.
+background_pattern='^(hermes-gateway|obsidian-[a-z-]+|kunifiedpush-distributor|gvfs-[a-z-]+|xdg-document-portal|xdg-permission-store|at-spi-dbus-bus|dconf|gnome-keyring-daemon|uresourced|firecrawl-safe)[.]service$'
 mkdir -p "$state_dir"
 
 on_ac() {
   [[ -r "$ac_path" ]] && [[ "$(<"$ac_path")" == 1 ]]
+}
+
+efficiency_cpus() {
+  # CPUs whose capacity is below the largest one, as a cpuset list such as "0-3" or "0,1,2,3".
+  local cpu capacity max=0 list=()
+  for cpu in "$cpu_root"/cpu[0-9]*; do
+    [[ -r "$cpu/cpu_capacity" ]] || continue
+    capacity="$(<"$cpu/cpu_capacity")"
+    ((capacity > max)) && max="$capacity"
+  done
+  for cpu in "$cpu_root"/cpu[0-9]*; do
+    [[ -r "$cpu/cpu_capacity" ]] || continue
+    (($(<"$cpu/cpu_capacity") < max)) && list+=("${cpu##*/cpu}")
+  done
+  local IFS=,
+  printf '%s\n' "${list[*]}"
+}
+
+background_units() {
+  systemctl --user list-units --type=service --state=running --plain --no-legend 2>/dev/null |
+    awk -v pattern="$background_pattern" '$1 ~ pattern {print $1}'
+}
+
+pin_background() {
+  # $1: cpuset list, or empty to allow every CPU again. --runtime keeps it until reboot,
+  # across service restarts. Needs the cpuset controller delegated to the user manager.
+  local cpus="$1" unit
+  while IFS= read -r unit; do
+    systemctl --user set-property --runtime "$unit" "AllowedCPUs=$cpus" >/dev/null 2>&1 || true
+  done < <(background_units)
+}
+
+set_usage_refresh() {
+  systemctl --user "$1" obsidian-agent-usage.timer >/dev/null 2>&1 || true
+}
+
+charge_limit_wanted() {
+  if [[ -f "$charge_full_flag" ]]; then printf '100\n'; else printf '80\n'; fi
+}
+
+apply_charge_limit() {
+  local wanted
+  [[ -w "$charge_limit_path" ]] || return 0
+  wanted="$(charge_limit_wanted)"
+  [[ "$(<"$charge_limit_path")" == "$wanted" ]] && return 0
+  printf '%s\n' "$wanted" > "$charge_limit_path" 2>/dev/null || true
+}
+
+charge_full() {
+  case "${1:-status}" in
+    on) touch "$charge_full_flag" ;;
+    off) rm -f "$charge_full_flag" ;;
+    toggle) if [[ -f "$charge_full_flag" ]]; then rm -f "$charge_full_flag"; else touch "$charge_full_flag"; fi ;;
+    status)
+      if [[ ! -w "$charge_limit_path" ]]; then printf 'unavailable\n'
+      elif [[ -f "$charge_full_flag" ]]; then printf 'on\n'
+      else printf 'off\n'; fi
+      return 0
+      ;;
+    *) printf 'Usage: obsidian-power charge-full {on|off|toggle|status}\n' >&2; return 2 ;;
+  esac
+  apply_charge_limit
+  [[ "${2:-notify}" == quiet ]] && return 0
+  if [[ -f "$charge_full_flag" ]]; then
+    notify-send 'Charge to full' 'Charging to 100% until you next unplug' 2>/dev/null || true
+  else
+    notify-send 'Charge limit' 'Charging stops at 80%' 2>/dev/null || true
+  fi
+}
+
+unplugged() {
+  # "Charge to full" lasts until the next unplug.
+  [[ -f "$charge_full_flag" ]] || return 0
+  rm -f "$charge_full_flag"
+  apply_charge_limit
 }
 
 daemon_running() {
@@ -59,46 +141,57 @@ restore_bluetooth() {
   rm -f "$bluetooth_marker"
 }
 
+# Two modes. "auto" picks Full power on AC and Efficient on battery; a manual choice lasts
+# until the charger is next connected or removed.
 apply_mode() {
   local requested previous
   requested="${1:-auto}"
   previous="$(cat "$mode_file" 2>/dev/null || true)"
   if [[ "$requested" == auto ]]; then
-    if on_ac; then requested=ac; else requested=battery; fi
+    if on_ac; then requested=full; else requested=efficient; fi
   fi
 
   case "$requested" in
-    battery)
+    efficient)
       set_profile power-saver
       cap_brightness
       # Keep Bluetooth available for reconnecting devices on battery too.
       # Undo only a block previously created by this power policy.
       restore_bluetooth
       set_blur false
+      pin_background "$(efficiency_cpus)"
       ;;
-    ac)
-      set_profile balanced
-      restore_bluetooth
-      set_blur true
-      ;;
-    performance)
+    full)
       set_profile performance
       restore_bluetooth
       set_blur true
+      pin_background ''
       ;;
     *) printf 'Unknown power mode: %s\n' "$requested" >&2; return 2 ;;
   esac
+  # These follow the power source, not the mode.
+  if on_ac; then set_usage_refresh start; else set_usage_refresh stop; fi
+  apply_charge_limit
 
   printf '%s\n' "$requested" > "$mode_file"
+  # The idle policy reads the mode and power source when it starts (dim step, timeouts).
+  systemctl --user try-restart obsidian-idle.service >/dev/null 2>&1 || true
   if [[ "$previous" != "$requested" ]] && [[ "${2:-notify}" != quiet ]]; then
-    if [[ "$requested" == battery ]]; then
-      notify-send 'Low power mode' 'CPU limited • brightness capped at 55% • animations and blur off'
-    elif [[ "$requested" == performance ]]; then
-      notify-send 'High performance mode' 'Full CPU speed • higher power consumption'
+    if [[ "$requested" == efficient ]]; then
+      notify-send 'Efficient' 'CPU limited • background work on efficiency cores • brightness capped at 55% • animations and blur off'
     else
-      notify-send 'AC mode' 'Balanced performance • full desktop effects'
+      notify-send 'Full power' 'All cores at full speed • full desktop effects • uses more energy'
     fi
   fi
+}
+
+current_mode() {
+  case "$(active_profile)" in
+    power-saver) printf 'efficient\n' ;;
+    performance) printf 'full\n' ;;
+    '') printf 'unavailable\n' ;;
+    *) printf 'other\n' ;;
+  esac
 }
 
 status_text() {
@@ -109,12 +202,19 @@ status_text() {
     awk '/^[[:space:]]*capacity:/ {print $2; exit}')"
   power_raw="$(cat /sys/class/power_supply/macsmc-battery/power_now 2>/dev/null || printf 0)"
   watts="$(awk -v value="$power_raw" 'BEGIN {if (value < 0) value=-value; printf "%.1f", value/1000000}')"
-  profile="$(active_profile)"
+  case "$(current_mode)" in
+    efficient) profile=Efficient ;;
+    full) profile='Full power' ;;
+    *) profile="$(active_profile)" ;;
+  esac
   brightness="$(brightnessctl -d "$backlight_device" -m 2>/dev/null | cut -d, -f4)"
   if on_ac; then source='AC power'; else source='battery'; fi
-  printf '%s • %s%% • %s W\nProfile: %s • Brightness: %s • Health: %s\n' \
+  printf '%s • %s%% • %s W\nMode: %s • Brightness: %s • Health: %s\n' \
     "$source / $battery_status" "$capacity" "$watts" \
     "${profile:-unknown}" "${brightness:-unknown}" "${health:-unknown}"
+  if [[ -r "$charge_limit_path" ]]; then
+    printf 'Charge limit: %s%% (Charge to full: %s)\n' "$(<"$charge_limit_path")" "$(charge_full status)"
+  fi
   local policy maximum governor
   for policy in /sys/devices/system/cpu/cpufreq/policy*; do
     maximum="$(<"$policy/scaling_max_freq")"
@@ -130,16 +230,16 @@ daemon() {
   fi
   printf '%s\n' "$$" > "$daemon_pid"
   trap 'rm -f "$daemon_pid"' EXIT
-  if on_ac; then previous_source=ac; else previous_source=battery; fi
-  apply_mode "$previous_source" quiet
+  if on_ac; then previous_source=ac; else previous_source=battery; unplugged; fi
+  apply_mode auto quiet
   while IFS= read -r _; do
     if on_ac; then source=ac; else source=battery; fi
     # Battery percentage updates must not override a manually selected mode
     # or reconfigure the compositor. Only react to a charger transition.
     if [[ "$source" != "$previous_source" ]]; then
-      apply_mode "$source"
+      [[ "$source" == battery ]] && unplugged
+      apply_mode auto
       previous_source="$source"
-      systemctl --user try-restart obsidian-idle.service
     fi
   done < <(upower --monitor)
   return 1
@@ -149,30 +249,31 @@ case "${1:-status}" in
   daemon) daemon ;;
   daemon-status) daemon_running ;;
   auto) apply_mode auto ;;
-  battery|saver|low) apply_mode battery ;;
-  ac|balanced) apply_mode ac ;;
-  high|performance) apply_mode performance ;;
+  # Older names map onto the two modes.
+  efficient|battery|saver|low) apply_mode efficient ;;
+  full|ac|balanced|high|performance) apply_mode full ;;
+  mode) current_mode ;;
   menu)
     panel="${XDG_DATA_HOME:-$HOME/.local/share}/obsidian-power/panel.py"
     if [[ -f "$panel" ]] && /usr/bin/python3 -c 'import gi; gi.require_version("Gtk", "3.0"); gi.require_version("GtkLayerShell", "0.1")' 2>/dev/null; then
       exec /usr/bin/python3 "$panel"
     fi
-    choice="$(printf 'Automatic\nLow power\nBalanced\nHigh performance\n' | rofi -dmenu -p 'Power mode')" || exit 0
+    choice="$(printf 'Automatic\nEfficient\nFull power\n' | rofi -dmenu -p 'Power mode')" || exit 0
     case "$choice" in
       Automatic) apply_mode auto ;;
-      'Low power') apply_mode battery ;;
-      Balanced) apply_mode ac ;;
-      'High performance') apply_mode performance ;;
+      Efficient) apply_mode efficient ;;
+      'Full power') apply_mode full ;;
     esac
     ;;
   toggle)
-    if [[ "$(active_profile)" == power-saver ]]; then
-      apply_mode ac
+    if [[ "$(current_mode)" == efficient ]]; then
+      apply_mode full
     else
-      apply_mode battery
+      apply_mode efficient
     fi
     ;;
+  charge-full) charge_full "${2:-status}" ;;
   status) status_text ;;
   notice) notify-send 'Power and battery' "$(status_text)" ;;
-  *) printf 'Usage: obsidian-power {daemon|daemon-status|auto|low|balanced|high|menu|toggle|status|notice}\n' >&2; exit 2 ;;
+  *) printf 'Usage: obsidian-power {daemon|daemon-status|auto|efficient|full|mode|menu|toggle|charge-full|status|notice}\n' >&2; exit 2 ;;
 esac

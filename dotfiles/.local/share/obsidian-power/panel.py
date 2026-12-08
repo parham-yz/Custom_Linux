@@ -16,11 +16,17 @@ from gi.repository import Gdk, Gio, GLib, Gtk, GtkLayerShell, Pango
 BACKEND = Path.home() / '.local/bin/obsidian-power'
 CONFIG = Path(os.environ.get('XDG_CONFIG_HOME', Path.home() / '.config'))
 BATTERY = Path('/sys/class/power_supply/macsmc-battery')
+# Efficient is the default on battery and Full power the default on AC; either can be chosen
+# by hand, and the choice lasts until the charger is next connected or removed.
 MODES = (
-    ('power-saver', 'low', 'Low power', 'Longer battery life · limited CPU speed', 'power-profile-power-saver-symbolic'),
-    ('balanced', 'balanced', 'Balanced', 'Speed when you need it', 'power-profile-balanced-symbolic'),
-    ('performance', 'high', 'High performance', 'Maximum speed · more energy', 'power-profile-performance-symbolic'),
+    ('power-saver', 'efficient', 'Efficient', 'Default on battery',
+     'Longer battery life · background work on efficiency cores · CPU limited',
+     'power-profile-power-saver-symbolic'),
+    ('performance', 'full', 'Full power', 'Default when plugged in',
+     'All cores at full speed · full desktop effects · more energy and heat',
+     'power-profile-performance-symbolic'),
 )
+KNOWN_PROFILES = {'power-saver', 'balanced', 'performance'}
 
 
 def style(widget, name):
@@ -66,7 +72,7 @@ def read_profile():
         'net.hadess.PowerProfiles', 'ActiveProfile'],
         check=True, capture_output=True, text=True, timeout=4)
     fields = shlex.split(result.stdout)
-    if len(fields) != 2 or fields[1] not in {mode[0] for mode in MODES}:
+    if len(fields) != 2 or fields[1] not in KNOWN_PROFILES:
         raise ValueError('Unknown power profile')
     return fields[1]
 
@@ -173,7 +179,7 @@ class Panel(Gtk.Application):
 
         modes = column(0)
         group = style(column(0), 'mode-group')
-        for profile, command, title, description, icon_name in MODES:
+        for profile, command, title, hint, description, icon_name in MODES:
             item = style(Gtk.Button(), 'mode-row')
             item.get_accessible().set_name(title)
             item.set_tooltip_text(description)
@@ -182,6 +188,7 @@ class Panel(Gtk.Application):
             row.pack_start(image, False, False, 0)
             text = column(4)
             text.pack_start(label(title, 'strong'), False, False, 0)
+            text.pack_start(label(hint, 'muted'), False, False, 0)
             row.pack_start(text, True, True, 0)
             check = Gtk.Image.new_from_icon_name('object-select-symbolic', Gtk.IconSize.BUTTON)
             check.set_opacity(0)
@@ -201,7 +208,8 @@ class Panel(Gtk.Application):
         self.feedback.set_no_show_all(True)
         layout.pack_start(self.feedback, False, False, 0)
         self.recommend = style(Gtk.Button(label='Automatic'), 'quiet')
-        self.recommend.set_tooltip_text('Low power on battery; Balanced when plugged in.\nManual choices last until the power source changes.')
+        self.recommend.set_tooltip_text('Full power when plugged in; Efficient on battery.\n'
+                                        'A manual choice lasts until you plug in or unplug.')
         self.recommend.connect('clicked', lambda *_: self.select('auto'))
         layout.pack_start(self.recommend, False, False, 0)
         self.load_style()
@@ -305,8 +313,8 @@ class Panel(Gtk.Application):
             try:
                 subprocess.run([str(BACKEND), command], check=True, capture_output=True, text=True, timeout=20)
                 state = read_state()
-                expected = {'low': 'power-saver', 'balanced': 'balanced', 'high': 'performance'}
-                target = expected.get(command, 'balanced' if state['on_ac'] else 'power-saver')
+                expected = {mode[1]: mode[0] for mode in MODES}
+                target = expected.get(command, 'performance' if state['on_ac'] else 'power-saver')
                 if state['profile'] != target:
                     state = None
             except (OSError, ValueError, subprocess.SubprocessError):

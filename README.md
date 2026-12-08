@@ -114,9 +114,14 @@ for installation, controls, privacy, and verification.
 
 Closing the lid suspends the laptop unless an external display is connected.
 Hermes is an ordinary application and cannot keep the laptop awake: its former
-keep-awake service is disabled and masked. `obsidian-sleep-report` shows the
-drain of each suspend, lid closures that did not suspend, and any lock blocking
-sleep now. See
+keep-awake service is disabled and masked. There are two power modes: Efficient
+(the default on battery: background services on the efficiency cores and a
+capped CPU) and Full power (the default when plugged in). Either can be chosen
+from the battery icon, Quick settings or Super+Ctrl+P until the charger is next
+connected or removed. On battery the laptop suspends after 10 idle minutes. On
+AC, charging stops at 80% unless **Charge to full** is on.
+`obsidian-sleep-report` shows the drain of each suspend, lid closures that did
+not suspend, and any lock blocking sleep now. See
 [POWER_MANAGEMENT.md](POWER_MANAGEMENT.md) for the cause of the earlier
 overnight drain and the Asahi suspend floor of about 0.9 W.
 

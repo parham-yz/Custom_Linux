@@ -1,0 +1,4 @@
+# Stop charging the internal battery at 80% by default, and let members of the wheel group
+# change the limit, so that obsidian-power's "Charge to full" toggle works without sudo.
+# Delete this file and reboot to go back to charging to 100%.
+ACTION=="add", SUBSYSTEM=="power_supply", KERNEL=="macsmc-battery", ATTR{charge_control_end_threshold}="80", RUN+="/usr/bin/chgrp wheel /sys%p/charge_control_end_threshold", RUN+="/usr/bin/chmod 0664 /sys%p/charge_control_end_threshold"

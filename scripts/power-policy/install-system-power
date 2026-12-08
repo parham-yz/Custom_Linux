@@ -1,0 +1,74 @@
+#!/usr/bin/bash
+# Install the system half of the battery policy (run as root, e.g. with pkexec or sudo):
+#   - tuned profiles, with the battery profile's CPU caps (efficiency 1.75 GHz, performance 1.97 GHz);
+#   - re-activate tuned, which has applied no profile since /etc/tuned/active_profile was emptied;
+#   - an 80% charge limit that members of wheel may change ("Charge to full");
+#   - cpuset delegation, so the user's background services can be pinned to the efficiency cores.
+# Replaced files are copied to /var/lib/obsidian-power/backup-<time>/ first.
+set -euo pipefail
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export LC_ALL=C
+source_dir=$(cd -- "$(dirname -- "$0")" && pwd)
+[[ $EUID == 0 ]] || { printf 'Run this as root, e.g. pkexec %s\n' "$source_dir/install-system-power" >&2; exit 1; }
+
+battery=/sys/class/power_supply/macsmc-battery
+limit="$battery/charge_control_end_threshold"
+rule=/etc/udev/rules.d/90-obsidian-charge-limit.rules
+dropin=/etc/systemd/system/user@.service.d/90-obsidian-cpuset.conf
+profiles=(obsidian-low obsidian-balanced obsidian-high)
+
+for profile in "${profiles[@]}"; do
+  [[ -f "$source_dir/tuned/$profile/tuned.conf" ]] || { printf 'Missing %s\n' "$source_dir/tuned/$profile/tuned.conf" >&2; exit 1; }
+done
+[[ -f "$source_dir/90-obsidian-charge-limit.rules" && -f "$source_dir/90-obsidian-cpuset.conf" ]] ||
+  { printf 'Missing rule or drop-in next to this script\n' >&2; exit 1; }
+udevadm verify "$source_dir/90-obsidian-charge-limit.rules" >/dev/null
+
+backup="/var/lib/obsidian-power/backup-$(date +%Y%m%d-%H%M%S)"
+install -d -m 700 "$backup"
+for profile in "${profiles[@]}"; do
+  [[ -d "/etc/tuned/profiles/$profile" ]] && cp -a "/etc/tuned/profiles/$profile" "$backup/"
+done
+for file in "$rule" "$dropin" /etc/tuned/active_profile /etc/tuned/profile_mode; do
+  [[ -e "$file" ]] && cp -a --parents "$file" "$backup/"
+done
+printf 'Backed up the files being replaced to %s\n' "$backup"
+
+for profile in "${profiles[@]}"; do
+  install -d -m 755 "/etc/tuned/profiles/$profile"
+  install -m 644 "$source_dir/tuned/$profile/tuned.conf" "/etc/tuned/profiles/$profile/tuned.conf"
+done
+install -m 644 "$source_dir/90-obsidian-charge-limit.rules" "$rule"
+install -d -m 755 "$(dirname "$dropin")"
+install -m 644 "$source_dir/90-obsidian-cpuset.conf" "$dropin"
+restorecon -R /etc/tuned/profiles "$rule" "$(dirname "$dropin")" 2>/dev/null || true
+
+udevadm control --reload
+systemctl daemon-reload
+
+# Apply the charge limit and its permissions now; the udev rule does this at every boot.
+if [[ -e "$limit" ]]; then
+  chgrp wheel "$limit"
+  chmod 0664 "$limit"
+  if [[ "$(<"$limit")" != 80 ]]; then
+    printf '80\n' > "$limit" || printf 'The battery driver refused an 80%% limit; charging stays at 100%%.\n' >&2
+  fi
+fi
+
+# tuned loads but does not apply profiles while it has no active profile. Setting one starts it.
+# obsidian-power then keeps it in step with the mode: Full power (obsidian-high) on AC,
+# Efficient (obsidian-low) on battery.
+if [[ "$(cat /sys/class/power_supply/macsmc-ac/online 2>/dev/null)" == 1 ]]; then
+  tuned-adm profile obsidian-high
+else
+  tuned-adm profile obsidian-low
+fi
+sleep 2
+
+printf '\nActive tuned profile: %s\n' "$(tuned-adm active | sed 's/^Current active profile: //')"
+for policy in /sys/devices/system/cpu/cpufreq/policy*; do
+  printf '%s: max %s MHz, governor %s\n' "${policy##*/}" "$(( $(<"$policy/scaling_max_freq") / 1000 ))" "$(<"$policy/scaling_governor")"
+done
+[[ -e "$limit" ]] && printf 'Charge limit: %s%% (%s)\n' "$(<"$limit")" "$(stat -c '%A %G' "$limit")"
+printf 'cpuset delegation: installed; it applies from your next login.\n'
+printf 'Done.\n'

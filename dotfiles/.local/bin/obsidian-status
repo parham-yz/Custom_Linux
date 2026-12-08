@@ -7,6 +7,8 @@ import subprocess
 import sys
 
 STATE = Path(os.environ.get('XDG_STATE_HOME', Path.home() / '.local/state')) / 'obsidian-ember'
+CHARGE_LIMIT = Path(os.environ.get('OBSIDIAN_CHARGE_LIMIT_PATH',
+                                 '/sys/class/power_supply/macsmc-battery/charge_control_end_threshold'))
 
 
 def command(*args):
@@ -38,9 +40,12 @@ def states():
         'dnd': 'on' if 'do-not-disturb' in modes else 'off' if modes else 'unavailable',
         'awake': 'on' if running(STATE / 'toggles/inhibit.pid', 'systemd-inhibit') else 'off',
         'nightlight': 'on' if running(STATE / 'toggles/nightlight.pid', 'wlsunset') else 'off',
-        'power': 'on' if 'power-saver' in profile else 'off' if profile else 'unavailable',
+        'power': ('efficient' if 'power-saver' in profile else 'full power' if 'performance' in profile
+                  else 'balanced' if profile else 'unavailable'),
         'brightness': 'off' if (STATE / 'auto-brightness/disabled').exists() else 'on' if brightness == 'active' else 'unavailable',
         'keyboard': 'off' if (STATE / 'keyboard-light/disabled').exists() else 'on' if keyboard == 'active' else 'unavailable',
+        'chargefull': ('on' if (STATE / 'power/charge-full').exists() else 'off')
+                      if os.access(CHARGE_LIMIT, os.W_OK) else 'unavailable',
     }
 
 

@@ -58,6 +58,96 @@ so it may fail or retry after wake. Missed cron jobs run after wake.
 To undo, run `systemctl --user unmask hermes-keep-awake.service`, then copy the
 two files back from the backup folder and enable the service.
 
+## Battery and AC policy
+
+The policy assumes that AC power means a desk and heavier work, and that battery
+means travel with mail, maps and browsing. It copies macOS: background work runs
+on the efficiency cores, foreground apps may still use the performance cores,
+and heavy background jobs wait for the charger. macOS never switches the
+performance cores off, and Asahi cannot take cores offline anyway. An idle
+performance cluster powers down by itself.
+
+There are two power modes:
+
+- **Efficient** is the default on battery.
+- **Full power** is the default when plugged in.
+
+You can choose either at any time from:
+
+- the power panel (click the battery icon);
+- **Quick settings › Power mode**;
+- `Super+Ctrl+P`.
+
+A manual choice lasts until the charger is next connected or removed. At that
+point the default for the new power source applies again. **Automatic** in the
+power panel returns to the default straight away.
+
+| | Efficient | Full power |
+|---|---|---|
+| tuned profile | `obsidian-low` (schedutil) | `obsidian-high` (performance governor) |
+| CPU limit | efficiency cores 1.75 GHz, performance cores 1.97 GHz | none (2.42 / 3.20 GHz) |
+| Background services | efficiency cores only | all cores |
+| Brightness, blur, animations | brightness capped at 55%; blur and animations off | brightness unchanged; blur and animations on |
+| Idle screen | dims to 3% at 2 min, turns off at 3 min | turns off at 2 min on battery, 5 min on AC |
+
+Some settings depend on the power source, not the mode:
+
+| | Battery | AC |
+|---|---|---|
+| AI usage refresh (every 15 min) | paused | running |
+| Hermes | running | running |
+| Suspend when idle | 10 min | 3 h |
+| Charging | — | stops at 80% |
+
+In Efficient mode any input restores the previous brightness at once.
+Automatic brightness is paused while the screen is dimmed. Media playback and
+the Keep awake toggle prevent both the dimming and turning the screen off.
+
+Full power uses the performance governor, so busy cores run at full clock
+speed at once. That is the quickest setting, but the fanless chassis gets
+warmer. On battery it drains noticeably faster than Efficient.
+
+Background services are `hermes-gateway`, the `obsidian-*` services, and the
+file, keyring, accessibility and permission helpers. Speech-to-text, audio and
+the portals that draw dialogs stay on every core because you wait on them. A
+background service started after switching to Efficient is not pinned until the
+mode is next applied.
+
+**Charge to full** (Quick settings) charges to 100% until the next unplug,
+then the limit returns to 80%.
+
+`obsidian-power` applies all of this when the charger is connected or removed.
+`obsidian-power status` shows the mode, CPU limits and charge limit, and
+`obsidian-power mode` prints `efficient` or `full`. The older command names
+`low`, `battery`, `balanced`, `ac` and `high` map to the two modes.
+
+### Why the earlier battery mode did nothing
+
+On 8 November at 10:43, `/etc/tuned/active_profile` was emptied; the cause is
+unknown. Since then tuned has loaded profiles without applying them. On battery,
+the "CPU limited" notice was shown, but the limits, governor and sysctl
+settings never changed. tuned's log shows the last applied profile at 10:18
+that day.
+
+### System half (needs root once)
+
+`scripts/power-policy/install-system-power` (run it with `pkexec` or `sudo`)
+installs the tuned profiles and re-activates tuned. It also installs the 80%
+charge limit as a udev rule that lets the `wheel` group change it, and the
+`Delegate=cpuset` drop-in for `user@.service`. It copies the files it replaces
+to `/var/lib/obsidian-power/backup-<time>/`. Pinning takes effect from the next
+login.
+
+To undo:
+
+1. Delete `/etc/udev/rules.d/90-obsidian-charge-limit.rules` and
+   `/etc/systemd/system/user@.service.d/90-obsidian-cpuset.conf`.
+2. Restore the tuned profiles from the backup folder.
+3. Reboot.
+
+Test: `python3 scripts/test-power-policy.py` runs `obsidian-power` against
+stand-in system commands.
+
 ## Checking drain
 
 ```bash
@@ -116,9 +206,9 @@ Sources:
   `APPLE_USE_PMP` in the device tree. It saves about 0.5 W at idle on an M1
   Pro; its effect on the M2 is not known. Both would need a rebuilt device
   tree, and neither was changed.
-- **Idle timeouts.** On battery the screen turns off after 2 min and the laptop
-  suspends after 60 min (`~/.local/bin/obsidian-idle-action`). Awake and idle
-  it drew about 3.7 W on 2 December, so that hour can cost about 8% of the
-  battery. Lower `sleep_seconds` for the battery case to suspend sooner.
+- **Status bar polling.** The bar runs `obsidian-status bar`, a Python script,
+  every 2 seconds. That costs about 50 ms of CPU each time, or about 2.5% of one
+  core. A longer interval, plus a signal when a toggle changes, would remove most
+  of that cost.
 - **Upstream Hermes.** The stale `active_agents` field in
   `gateway_state.json` should be reported to the Hermes project.
