@@ -13,7 +13,9 @@ import backend as b
 RAW = [dict(id=0, name='eDP-1', width=2560, height=1664, refreshRate=60., scale=1.6,
             x=0, y=0, transform=0, mirrorOf='none', availableModes=['2560x1664@60.00Hz']),
        dict(id=1, name='DP-1', width=2560, height=1440, refreshRate=60., scale=1.,
-            x=1600, y=0, transform=0, mirrorOf='none', availableModes=['2560x1440@60.00Hz', '1920x1080@60.00Hz'])]
+            x=1600, y=0, transform=0, mirrorOf='none', description='Dell Inc. DELL U2723QE 6JY17P3',
+            availableModes=['2560x1440@60.00Hz', '1920x1080@60.00Hz'])]
+DELL = 'desc:Dell Inc. DELL U2723QE 6JY17P3'
 
 
 class Transactions(unittest.TestCase):
@@ -106,9 +108,29 @@ class Transactions(unittest.TestCase):
             b.validate(self.wanted, RAW)
 
     def test_disconnected_screen_preferences_survive_saving(self):
+        old = self.old + 'monitor = desc:InnoView 15 PORTABLE,1920x1080@60,4160x0,1\n'
+        text = b.render(self.wanted, old, RAW)
+        self.assertIn('desc:InnoView 15 PORTABLE', text)
+        self.assertEqual(text.count('monitor = ' + DELL + ','), 1)
+
+    def test_saved_rules_follow_the_screen_not_the_port(self):
         old = self.old + 'monitor = HDMI-A-1,1920x1080@60,4160x0,1\n'
-        self.assertIn('HDMI-A-1', b.render(self.wanted, old))
-        self.assertEqual(b.render(self.wanted, old).count('monitor = DP-1,'), 1)
+        text = b.render(self.wanted, old, RAW)
+        self.assertNotIn('monitor = DP-1,', text)
+        self.assertNotIn('HDMI-A-1', text)
+        self.assertIn('monitor = eDP-1,highres,0x0,1.6,', text)
+        self.assertIn(b.FALLBACK, text)
+
+    def test_best_mode_is_saved_as_highres_and_other_modes_stay_fixed(self):
+        self.assertIn('monitor = ' + DELL + ',highres,1700x0,1,', b.render(self.wanted, '', RAW))
+        self.wanted[1].update(width=1920, height=1080)
+        self.assertIn('monitor = ' + DELL + ',1920x1080@60.00000,1700x0,1,', b.render(self.wanted, '', RAW))
+
+    def test_unknown_screens_fall_back_to_highest_resolution(self):
+        self.assertEqual(b.FALLBACK, 'monitor = , highres, auto, auto')
+        raw = copy.deepcopy(RAW)
+        raw[1]['description'] = 'bad,description'
+        self.assertIn('monitor = DP-1,', b.render(b.snapshot(raw), '', raw))
 
     def test_rotated_dimensions_and_mirror_ids(self):
         m = b.snapshot(RAW)[1]

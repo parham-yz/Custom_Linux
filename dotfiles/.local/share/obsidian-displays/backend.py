@@ -13,6 +13,9 @@ import time
 CONFIG = Path.home() / '.config/hypr/obsidian-displays.conf'
 NAME = re.compile(r'^[A-Za-z0-9_.-]+$')
 MODE = re.compile(r'^(\d+)x(\d+)@([\d.]+)(?:Hz)?$')
+DESCRIPTION = re.compile(r'[^,\x00-\x1f\x7f]{1,200}')
+# Screens without a saved rule get their sharpest mode and a size-based scale.
+FALLBACK = 'monitor = , highres, auto, auto'
 
 
 def hypr(*args):
@@ -87,23 +90,54 @@ def validate(wanted, raw):
                 raise ValueError('Screens overlap. Drag them apart or choose a position preset.')
 
 
-def rule(m):
-    text = f"{m['name']},{m['width']}x{m['height']}@{m['rate']:.5f},{int(m['x'])}x{int(m['y'])},{m['scale']:g},transform,{int(m['transform'])}"
+def rule(m, output=None, mode=None):
+    mode = mode or f"{m['width']}x{m['height']}@{m['rate']:.5f}"
+    text = f"{output or m['name']},{mode},{int(m['x'])}x{int(m['y'])},{m['scale']:g},transform,{int(m['transform'])}"
     return text + (f",mirror,{m['mirror']}" if m['mirror'] else '')
 
 
-def render(wanted, previous=''):
-    names = {m['name'] for m in wanted}
+def info_for(m, raw):
+    return next((r for r in raw or [] if r['name'] == m['name']), {})
+
+
+def identity(m, raw=None):
+    """Saved rules follow the physical screen, so another screen on the same
+    port is not forced into this one's mode."""
+    if not m['name'].startswith('eDP'):
+        description = str(info_for(m, raw).get('description') or '').strip()
+        if DESCRIPTION.fullmatch(description):
+            return 'desc:' + description
+    return m['name']
+
+
+def best_mode(info):
+    modes = [(int(p[1]), int(p[2]), float(p[3])) for s in info.get('availableModes', []) if (p := MODE.fullmatch(s))]
+    return max(modes, key=lambda mode: (mode[0] * mode[1], mode[2]), default=None)
+
+
+def saved_rule(m, raw=None):
+    """The best advertised mode is saved as highres, so the screen still gets
+    its sharpest mode if a cable or dock changes what it can reach."""
+    best = best_mode(info_for(m, raw))
+    if best and (m['width'], m['height']) == best[:2] and abs(m['rate'] - best[2]) < 0.15:
+        return rule(m, identity(m, raw), 'highres')
+    return rule(m, identity(m, raw))
+
+
+def render(wanted, previous='', raw=None):
+    keys = {identity(m, raw) for m in wanted}
     lines = ['# Managed by Displays. Changes are saved only after confirmation.',
-             'monitor = , preferred, auto, 1']
-    if 'eDP-1' not in names:
+             FALLBACK]
+    if 'eDP-1' not in {m['name'] for m in wanted}:
         lines.append('monitor = eDP-1, preferred, auto, 1.6')
     for line in previous.splitlines():
-        match = re.match(r'monitor\s*=\s*([A-Za-z0-9_.-]+),', line)
-        if match and match[1] not in names and match[1] != 'eDP-1':
+        match = re.match(r'\s*monitor\s*=\s*([^,]*),', line)
+        # Keep disconnected screens' preferences. Port-named external rules
+        # are dropped: they applied one screen's mode to anything on that port.
+        if match and match[1].strip().startswith('desc:') and match[1].strip() not in keys:
             lines.append(line)
     for m in sorted(wanted, key=lambda x: bool(x['mirror'])):
-        lines.append('monitor = ' + rule(m))
+        lines.append('monitor = ' + saved_rule(m, raw))
     return '\n'.join(lines) + '\n'
 
 
@@ -179,7 +213,7 @@ def transaction(directory, config=CONFIG, duration=20):
                 if config.read_text() != old:
                     raise RuntimeError('Display configuration changed elsewhere; changes were not saved.')
                 atomic_write(config.with_suffix('.conf.previous'), old)
-                atomic_write(config, render(wanted, old))
+                atomic_write(config, render(wanted, old, raw))
                 committed = True
                 hypr('reload')
                 settle(wanted)

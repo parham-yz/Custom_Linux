@@ -68,7 +68,7 @@ def main():
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(ROOT / 'dotfiles' / name, target)
     if not backend.CONFIG.exists():
-        backend.atomic_write(backend.CONFIG, backend.render(wanted))
+        backend.atomic_write(backend.CONFIG, backend.render(wanted, raw=raw))
     backend.atomic_write(live_hypr, new_hypr)
     backend.atomic_write(live_menu, new_menu)
     live_menu.chmod(0o755)
@@ -87,7 +87,7 @@ def main():
     rp.write_text(integrate_menu(rp.read_text()))
     portable = ROOT / 'dotfiles/.config/hypr/obsidian-displays.conf'
     if not portable.exists():
-        portable.write_text('# Defaults; Displays saves your confirmed layout here.\nmonitor = , preferred, auto, 1\nmonitor = eDP-1, preferred, auto, 1.6\n')
+        portable.write_text('# Defaults; Displays saves your confirmed layout here.\nmonitor = , highres, auto, auto\nmonitor = eDP-1, preferred, auto, 1.6\n')
     subprocess.run(['update-desktop-database', str(HOME / '.local/share/applications')], check=False)
     print('Installed Displays. Existing monitor geometry retained. Backup:', backup)
 

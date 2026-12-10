@@ -27,10 +27,18 @@ advertised mode. If a mode fails, the trial is reverted.
 ## Configuration and recovery
 
 Confirmed layouts are stored in `~/.config/hypr/obsidian-displays.conf`, included
-by `hyprland.conf`. The previous saved layout is kept beside it as
-`obsidian-displays.conf.previous`. Disconnected external-display preferences
-are retained when another connected screen is adjusted. Unknown screens use
-the existing preferred-mode fallback; the built-in default is scale 1.6.
+by `hyprland.lua`. The previous saved layout is kept beside it as
+`obsidian-displays.conf.previous`.
+
+External screens are saved by their EDID description (`desc:Dell Inc. DELL
+U2723QE …`), not by port, so plugging a different monitor into the same
+USB-C port no longer forces it into the previous monitor's resolution.
+Disconnected screens keep their saved settings. When the chosen mode is the
+screen's best advertised mode, it is saved as `highres`, so the screen still
+gets its sharpest mode if a cable or dock changes what it can reach. Screens
+without a saved rule use `highres` with Hyprland's automatic scale; the
+built-in default is scale 1.6. Older port-named external rules (`DP-1,…`) are
+removed the next time a layout is saved.
 
 If an application or compositor failure prevents automatic recovery, restore
 the previous layout from a terminal and reload:
