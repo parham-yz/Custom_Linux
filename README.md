@@ -203,6 +203,20 @@ settings. Middle-click scans and refreshes the menu; right-click toggles power.
 Headphones and headsets use the installed PipeWire/WirePlumber A2DP and HFP/HSP
 profiles. PIN or passkey devices fall back to an interactive pairing terminal.
 
+If the Apple Magic Keyboard (or another keyboard) shows as paired but will not
+connect, typically after it was used with a Mac or iPad, run:
+
+```bash
+obsidian-bluetooth-repair            # default: any device named "Magic Keyboard"
+obsidian-bluetooth-repair "K380"     # or part of another name, or a MAC address
+```
+
+It forgets the stale pairing, asks you to switch the keyboard off and on, then
+pairs, trusts and connects it while it is discoverable. It accepts the pairing
+confirmation, shows any passkey or PIN to type on the keyboard, retries refused
+connections, and verifies the keyboard stays connected. No cable is needed; on
+Linux the cable only makes it a wired keyboard.
+
 ## iPhone USB-only tethering
 
 Connect and unlock the iPhone, enable **Settings → Personal Hotspot → Allow
@@ -243,6 +257,7 @@ The configuration is tailored to Fedora Asahi Remix on Apple Silicon and a 2560�
 ./scripts/test-agent-integration.sh
 /usr/bin/python3 scripts/test-hermes-assistant.py
 ./scripts/test-bluetooth-integration.sh
+python3 scripts/test-bluetooth-repair.py
 python3 scripts/test-desktop-ui.py
 python3 scripts/test-capture.py
 python3 scripts/test-brightness-hold.py

@@ -1,0 +1,229 @@
+#!/usr/bin/python3
+"""Forget a Bluetooth keyboard, wait for it to restart, then pair, trust and connect it.
+
+Apple keyboards keep one host key. After they are paired with a Mac or iPad,
+or when a pairing is left half-finished, BlueZ still lists the keyboard as
+paired but every connection fails ("Invalid exchange", "br-connection-create-
+socket"). A clean pairing fixes that: forget it here, power-cycle the
+keyboard, pair, trust and connect while it is still discoverable.
+"""
+import argparse
+import os
+import re
+import secrets
+import select
+import shutil
+import subprocess
+import sys
+import time
+
+DEFAULT_TARGET = 'Magic Keyboard'
+MAC = re.compile(r'^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$')
+ANSI = re.compile(r'\x1b\[[0-9;?]*[A-Za-z]|\x01|\x02|\r')
+DEVICE_LINE = re.compile(r'\b(?:NEW|CHG)\]? Device (([0-9A-F]{2}:){5}[0-9A-F]{2})\s+(?:Name: |Alias: )?(.*)$')
+TTY = sys.stdout.isatty()
+
+
+def say(text, style=''):
+    codes = {'bold': '1', 'ok': '1;32', 'warn': '1;33', 'error': '1;31', 'dim': '2'}
+    if TTY and style:
+        text = f'\x1b[{codes[style]}m{text}\x1b[0m'
+    print(text, flush=True)
+
+
+def notify(title, body):
+    if shutil.which('notify-send'):
+        subprocess.run(['notify-send', '-a', 'Bluetooth', title, body], capture_output=True)
+
+
+def bt(*args, timeout=10):
+    try:
+        result = subprocess.run(['bluetoothctl', *args], capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return ''
+    return ANSI.sub('', result.stdout)
+
+
+def field(info, key):
+    match = re.search(rf'^\s*{re.escape(key)}:\s*(.*)$', info, re.M)
+    return match[1].strip() if match else ''
+
+
+def known_devices():
+    devices = []
+    for line in bt('devices').splitlines():
+        match = re.match(r'^Device (\S+) (.*)$', line.strip())
+        if match and MAC.fullmatch(match[1]):
+            devices.append((match[1].upper(), match[2].strip()))
+    return devices
+
+
+def ensure_controller():
+    if not shutil.which('bluetoothctl'):
+        sys.exit('bluetoothctl is not installed.')
+    if subprocess.run(['systemctl', 'is-active', '--quiet', 'bluetooth.service']).returncode:
+        sys.exit('The Bluetooth service is not running: systemctl start bluetooth')
+    if field(bt('show'), 'Powered') != 'yes':
+        if shutil.which('rfkill'):
+            subprocess.run(['rfkill', 'unblock', 'bluetooth'], capture_output=True)
+        bt('power', 'on')
+        if field(bt('show'), 'Powered') != 'yes':
+            sys.exit('Could not turn Bluetooth on. Check airplane mode.')
+
+
+class Session:
+    """One interactive bluetoothctl, so the pairing agent stays registered."""
+
+    def __init__(self):
+        self.proc = subprocess.Popen(['stdbuf', '-oL', 'bluetoothctl'] if shutil.which('stdbuf') else ['bluetoothctl'],
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     stderr=subprocess.STDOUT)
+        self.pending = ''
+
+    def send(self, command):
+        self.proc.stdin.write((command + '\n').encode())
+        self.proc.stdin.flush()
+
+    def read(self, seconds):
+        """Return complete lines plus the unfinished prompt text, if any."""
+        ready, _, _ = select.select([self.proc.stdout], [], [], seconds)
+        if ready:
+            chunk = os.read(self.proc.stdout.fileno(), 65536)
+            if not chunk:
+                raise RuntimeError('bluetoothctl exited unexpectedly.')
+            self.pending += ANSI.sub('', chunk.decode(errors='replace'))
+        *lines, self.pending = self.pending.split('\n')
+        return lines, self.pending
+
+    def clear_prompt(self):
+        self.pending = ''
+
+    def close(self):
+        try:
+            self.send('scan off')
+            self.send('quit')
+            self.proc.wait(3)
+        except Exception:
+            self.proc.kill()
+
+
+def is_target(mac, name, target):
+    if MAC.fullmatch(target):
+        return mac.upper() == target.upper()
+    return target.lower() in name.lower()
+
+
+def run(target, wait, keep_pairing):
+    ensure_controller()
+    matches = [(mac, name) for mac, name in known_devices() if is_target(mac, name, target)]
+    if len(matches) > 1 and not MAC.fullmatch(target):
+        say(f'Several known devices match "{target}":', 'warn')
+        for mac, name in matches:
+            say(f'  {mac}  {name}')
+        sys.exit('Run again with the MAC address of the one to pair.')
+    known_mac = matches[0][0] if matches else None
+    if known_mac and not keep_pairing:
+        bt('remove', known_mac)
+        say(f'Forgot the old pairing for {matches[0][1]} ({known_mac}).', 'dim')
+
+    session = Session()
+    for command in ('agent KeyboardDisplay', 'default-agent', 'pairable on', 'scan on'):
+        session.send(command)
+    say(f'Looking for "{target}"…', 'bold')
+    say('Turn the keyboard off, wait 3 seconds, then turn it back on.')
+    say('(Older Apple Wireless Keyboard: hold its power button until the light blinks.)', 'dim')
+
+    state, device, name = 'scan', None, target
+    answered, connect_tries, retry_at = set(), 0, None
+    deadline = time.monotonic() + wait
+    try:
+        while time.monotonic() < deadline:
+            lines, prompt = session.read(0.5)
+            for line in lines:
+                found = DEVICE_LINE.search(line)
+                if state == 'scan' and found and (found[1] == known_mac or is_target(found[1], found[3], target)):
+                    device, name = found[1], (found[3] or found[1])
+                    say(f'Found {name} ({device}). Pairing…', 'bold')
+                    session.send('scan off')
+                    session.send(f'pair {device}')
+                    state, deadline = 'pairing', time.monotonic() + 60
+                elif state == 'pairing' and 'Pairing successful' in line:
+                    say('Paired. Trusting and connecting…')
+                    session.send(f'trust {device}')
+                    session.send(f'connect {device}')
+                    state, connect_tries, deadline = 'connecting', 1, time.monotonic() + 45
+                elif state == 'pairing' and (failure := re.search(r'Failed to pair: (.*)', line)):
+                    raise RuntimeError(f'Pairing failed ({failure[1].strip()}). Restart the keyboard and run this again.')
+                elif state == 'connecting' and ('Connection successful' in line or f'{device} Connected: yes' in line):
+                    time.sleep(2)  # A rejected HID channel drops the link within a second.
+                    if field(bt('info', device), 'Connected') == 'yes':
+                        state = 'done'
+                        break
+                elif state == 'connecting' and 'Failed to connect' in line:
+                    if connect_tries >= 4:
+                        raise RuntimeError('Paired, but the keyboard refused to connect. Make sure no Mac or iPad '
+                                           'nearby is using it, restart the keyboard and run this again.')
+                    say(f'Connection attempt {connect_tries} failed; retrying…', 'dim')
+                    retry_at = time.monotonic() + 2
+            if state == 'done':
+                break
+            if retry_at and time.monotonic() >= retry_at:
+                connect_tries += 1
+                retry_at = None
+                session.send(f'connect {device}')
+            # Prompts end without a newline and are redrawn after every event.
+            for match in re.finditer(r'(?<!Confirm )Passkey: (\d+)', '\n'.join(lines + [prompt])):
+                if match[1] not in answered:
+                    answered.add(match[1])
+                    say(f'Type {match[1]} on the keyboard, then press Enter.', 'warn')
+            if (match := re.search(r'Confirm passkey (\d+)', prompt)) and match[1] not in answered:
+                answered.add(match[1])
+                say(f'Accepting passkey {match[1]}.', 'dim')
+                session.send('yes')
+                session.clear_prompt()
+            elif 'Enter PIN code' in prompt:
+                pin = f'{secrets.randbelow(1_000_000):06d}'
+                session.send(pin)
+                session.clear_prompt()
+                say(f'Type {pin} on the keyboard, then press Enter.', 'warn')
+            elif re.search(r'Authorize service .*\(yes/no\)', prompt):
+                session.send('yes')
+                session.clear_prompt()
+        else:
+            if state == 'scan':
+                raise RuntimeError(f'"{target}" did not appear. Turn it off and on again, keep it close, '
+                                   'and make sure it is not connected to another device.')
+            raise RuntimeError('Timed out while pairing. Restart the keyboard and run this again.')
+    finally:
+        session.close()
+
+    say(f'{name} is connected.', 'ok')
+    battery = re.search(r'Battery Percentage: \S+ \((\d+)\)', bt('info', device))
+    if battery:
+        say(f'Battery: {battery[1]}%', 'dim')
+    say('It is trusted, so it will reconnect by itself from now on.', 'dim')
+    notify('Bluetooth connected', name)
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description='Forget, re-pair, trust and connect a Bluetooth keyboard (default: Apple Magic Keyboard).')
+    parser.add_argument('device', nargs='?', default=DEFAULT_TARGET,
+                        help=f'MAC address or part of the device name (default: "{DEFAULT_TARGET}")')
+    parser.add_argument('--wait', type=int, default=180, metavar='SECONDS',
+                        help='how long to wait for the device to appear (default: 180)')
+    parser.add_argument('--keep-pairing', action='store_true',
+                        help='do not forget the existing pairing first')
+    args = parser.parse_args()
+    try:
+        run(args.device, args.wait, args.keep_pairing)
+    except RuntimeError as error:
+        say(str(error), 'error')
+        notify('Bluetooth pairing failed', str(error))
+        sys.exit(1)
+    except KeyboardInterrupt:
+        sys.exit(130)
+
+
+if __name__ == '__main__':
+    main()
