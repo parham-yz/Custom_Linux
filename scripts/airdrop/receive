@@ -1,7 +1,7 @@
 #!/usr/bin/bash
 # Keep the receiver and its temporary credentials in the desktop session.
 set -euo pipefail
-export PATH=/usr/bin:/usr/sbin:/bin LC_ALL=C PYTHONDONTWRITEBYTECODE=1
+export PATH=/usr/bin:/usr/sbin:/bin LC_ALL=C.UTF-8 PYTHONDONTWRITEBYTECODE=1
 umask 077
 here=$(cd "$(dirname "$0")" && pwd)
 cd "$here"
@@ -21,10 +21,20 @@ fi
 [[ $# == 0 ]] || exit 2
 window=/run/asahi-airdrop-window
 [[ ! -e $window && ! -e /sys/class/net/awdl0 ]] || { echo 'AirDrop is already active or needs cleanup.' >&2; exit 1; }
+control=${XDG_RUNTIME_DIR:?}/obsidian-airdrop
+mkdir -p "$control"
+exec 8>"$control/lock"
+flock -n 8 || { echo 'AirDrop is already starting.' >&2; exit 1; }
+rm -f -- "$control"/{stop,closing,receiver}
 dest=$HOME/Downloads/AirDrop
 mkdir -p "$dest"
 state=$(mktemp -d "${XDG_RUNTIME_DIR:?}/asahi-airdrop.XXXXXXXX")
-trap 'rm -rf -- "$state"' EXIT
+cleanup() {
+    rm -f -- "$control"/{owner,receiver,stop,closing}
+    rm -rf -- "$state"
+}
+trap cleanup EXIT
+echo "$$" > "$control/owner"
 mkdir -p "$state/config/omdrop" "$state/keys"
 printf 'ask\n' > "$state/config/omdrop/receive-mode"
 printf 'never\n' > "$state/config/omdrop/open-links"
@@ -32,10 +42,19 @@ echo 'Five-minute AirDrop test. Wi-Fi will briefly disconnect twice. Keep Ethern
 # pkexec owns the radio for the whole window including rollback.
 pkexec "$here/radio" &
 radio=$!
+# pkexec changes UID. A signal permission check on its PID would report
+# failure even when our child is running and owns a healthy radio.
+radio_running() { jobs -pr | grep -Fx "$radio" >/dev/null; }
 while [[ ! -s $window/until || ! -s $window/supervisor ]]; do
-    if ! kill -0 "$radio" 2>/dev/null; then wait "$radio"; exit 1; fi
+    if ! radio_running; then
+        rc=0
+        wait "$radio" || rc=$?
+        if [[ -e $control/stop && $rc == 0 ]]; then exit 0; fi
+        exit 1
+    fi
     sleep 1
 done
+if [[ -e $control/stop ]]; then wait "$radio"; exit 0; fi
 until_epoch=$(cat "$window/until")
 [[ $until_epoch =~ ^[0-9]+$ ]]
 seconds=$((until_epoch - $(date +%s)))
@@ -50,17 +69,30 @@ XDG_CONFIG_HOME=$state/config timeout "$seconds" .local/omdrop-receiver \
     --iface awdl0 --name 'Asahi MacBook Air' --keys "$state/keys" \
     --outdir "$dest" --max-receive-percent 2 > "$state/receiver.log" 2>&1 &
 receiver=$!
-sleep 1
-if kill -0 "$receiver" 2>/dev/null; then
-    echo "Send to Asahi MacBook Air until $(date -d "@$until_epoch" +%T). Save location: $dest"
-else
-    echo 'Receiver failed. Waiting for the radio rollback.' >&2
-    tail -3 "$state/receiver.log" >&2
-fi
 rc=0
-wait "$radio" || rc=$?
-wait "$receiver" || { status=$?; [[ $status == 124 ]] || rc=$status; }
+for i in {1..20}; do
+    grep -q 'serving .*_airdrop' "$state/receiver.log" && break
+    kill -0 "$receiver" 2>/dev/null || break
+    sleep 0.25
+done
+if kill -0 "$receiver" 2>/dev/null && grep -q 'serving .*_airdrop' "$state/receiver.log"; then
+    echo "$receiver" > "$control/receiver"
+    echo "Send to Asahi MacBook Air until $(date -d "@$until_epoch" +%T). Save location: $dest"
+    notify-send -a AirDrop 'AirDrop is ready' 'Choose Asahi MacBook Air. Check the sender before accepting.' || true
+else
+    echo 'Receiver failed to listen. Restoring Wi-Fi.' >&2
+    rc=1
+fi
+while ((rc==0)) && [[ ! -e $control/stop && -s $window/until ]] && (( $(date +%s) < until_epoch )); do
+    radio_running || break
+    if ! kill -0 "$receiver" 2>/dev/null; then rc=1; break; fi
+    sleep 1
+done
+touch "$control/closing" "$control/stop"
+kill -TERM "$receiver" "$ble" "$menu" 2>/dev/null || true
+wait "$receiver" || true
 wait "$menu" || true
 wait "$ble" || true
+wait "$radio" || rc=$?
 echo "Successful uploads: $(grep -c 'POST /Upload HTTP/1.1" 200' "$state/receiver.log" || true)"
 exit "$rc"

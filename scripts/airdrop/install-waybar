@@ -1,0 +1,48 @@
+#!/usr/bin/python3
+"""Install the built receiver and merge only its Waybar module into the desktop."""
+import datetime
+import json
+from pathlib import Path
+import shutil
+import subprocess
+
+source = Path(__file__).resolve().parent
+dotfiles = source.parents[1] / "dotfiles"
+home = Path.home()
+bar = home / ".config/waybar"
+template = dotfiles / ".config/waybar"
+target = home / ".local/share/obsidian-airdrop"
+backup = home / ".local/state/obsidian-airdrop" / datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+
+if Path("/run/asahi-airdrop-window").exists() or Path("/sys/class/net/awdl0").exists():
+    raise SystemExit("Close AirDrop before reinstalling.")
+subprocess.run([source / "receive", "--check"], check=True)
+config = json.loads((bar / "config").read_text())
+module = "custom/airdrop"
+config[module] = json.loads((template / "config").read_text())[module]
+right = config["modules-right"]
+if module not in right:
+    right.insert(right.index("bluetooth"), module)
+css = (bar / "style.css").read_text()
+if "#custom-airdrop {" not in css:
+    block = (template / "style.css").read_text().split("\n#custom-airdrop {", 1)[1]
+    css = css.rstrip() + "\n\n#custom-airdrop {" + block.split("/* end AirDrop */")[0] + "/* end AirDrop */\n"
+
+backup.mkdir(mode=0o700, parents=True)
+for name in ("config", "style.css", "airdrop-symbolic.svg"):
+    if (bar / name).is_file():
+        shutil.copy2(bar / name, backup / name)
+print("Waybar backup", backup)
+target.mkdir(mode=0o700, parents=True, exist_ok=True)
+(target / ".local").mkdir(mode=0o700, exist_ok=True)
+for name in ("receive", "radio", "approval-menu"):
+    shutil.copy2(source / name, target / name)
+for name in ("SHA256SUMS", "radio.tar", "omdrop-receiver", "awdl_identity.py",
+             "awdl_plist.py", "ble-airdrop-adv.py"):
+    shutil.copy2(source / ".local" / name, target / ".local" / name)
+subprocess.run([target / "receive", "--check"], check=True)
+(home / ".local/bin").mkdir(parents=True, exist_ok=True)
+shutil.copy2(dotfiles / ".local/bin/obsidian-airdrop", home / ".local/bin/obsidian-airdrop")
+shutil.copy2(template / "airdrop-symbolic.svg", bar / "airdrop-symbolic.svg")
+(bar / "style.css").write_text(css)
+(bar / "config").write_text(json.dumps(config, indent=2) + "\n")

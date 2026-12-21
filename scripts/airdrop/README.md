@@ -6,7 +6,29 @@ Fedora Asahi Remix 44, Broadcom BCM4387 (`14e4:4433`) and the custom 16 KiB
 and [Omdrop](https://github.com/netmojo-systems/omdrop-plugin) on Linux.
 Only iPhone-to-Linux reception in Everyone mode was tested.
 
-## Run
+## Waybar
+
+After `./build`, run `./install-waybar` as your desktop user. The installer
+backs up the current bar under `~/.local/state/obsidian-airdrop/`, copies the
+receiver into `~/.local/share/obsidian-airdrop/`, and adds the button beside
+Bluetooth. Reload Waybar with `pkill -USR2 -u "$(id -u)" -x waybar`.
+Run `python3 test-waybar.py` for the offline UI tests.
+
+- Left-click the grey rings to start a five-minute session. Approve the local
+  admin prompt. Keep dock Ethernet connected and save work first.
+- Pulsing rings indicate startup or Wi-Fi restoration. To cancel startup,
+  click again and dismiss any pending authentication prompt.
+- Green rings and a countdown indicate a running receiver. Left-click to stop
+  early. Wait until an upload finishes before stopping.
+- Right-click to open `~/Downloads/AirDrop/` in Dolphin even when the receiver is off.
+- Check the sender on the desktop notification and choose Accept or Decline in Rofi.
+
+The button launches a transient user service. It never starts the radio at login.
+The installed app and the terminal command below share a session lock. Check
+`journalctl --user -u obsidian-airdrop.service -n 40` for startup problems.
+If the firmware fails its transmit checks, let Wi-Fi reconnect before retrying.
+
+## Terminal use
 
 Save open work. Keep dock Ethernet (`enu1u1u2`) connected with a default route.
 Wi-Fi (`wld0`) must already be connected. The test briefly disconnects Wi-Fi

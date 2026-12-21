@@ -10,6 +10,10 @@ umask 022
 ip route show default | grep -q 'dev enu1u1u2 '
 nm=/run/NetworkManager/conf.d/99-awdl-trial.conf
 [[ ! -e $nm && ! -L $nm ]]
+[[ ${PKEXEC_UID:-} =~ ^[0-9]+$ ]]
+control=/run/user/$PKEXEC_UID/obsidian-airdrop
+cancelled() { [[ -e $control/stop || ! -e $control/owner ]]; }
+if cancelled; then exit 0; fi
 profile=$(nmcli -g GENERAL.CON-UUID device show wld0)
 [[ $profile =~ ^[0-9a-f-]{36}$ ]]
 # Stage a private copy before executing any of the bundled helpers.
@@ -77,6 +81,7 @@ printf '[device-awdl-trial]\nmatch-device=interface-name:awdl0\nmanaged=0\n' > "
 trap restore EXIT
 trap 'exit 130' HUP TERM INT
 nmcli general reload conf
+if cancelled; then exit 0; fi
 nmcli -w 8 device disconnect wld0
 sleep 1
 rmmod brcmfmac_wcc
@@ -86,10 +91,23 @@ modprobe brcmfmac_wcc
 [[ -e /sys/module/brcmfmac/parameters/awdl_trace ]]
 echo 'AWDL driver loaded'
 wifi_ready
+if cancelled; then exit 0; fi
 timeout 65 ./awdl-up
-timeout 170 ./omdrop-discoverable start 300
+if cancelled; then exit 0; fi
+# GNU timeout forwards TERM to the whole startup process group.
+timeout 170 ./omdrop-discoverable start 300 &
+gate=$!
+while kill -0 "$gate" 2>/dev/null; do
+    if cancelled; then
+        kill -TERM "$gate" 2>/dev/null || true
+        wait "$gate" || true
+        exit 0
+    fi
+    sleep 1
+done
+wait "$gate"
 echo 'AirDrop radio ready'
 for ((s=0;s<300;s++)); do
-    [[ -s /run/asahi-airdrop-window/until ]] || break
+    if cancelled || [[ ! -s /run/asahi-airdrop-window/until ]]; then break; fi
     sleep 1
 done

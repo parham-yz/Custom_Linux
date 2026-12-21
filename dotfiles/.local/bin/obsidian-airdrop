@@ -1,0 +1,114 @@
+#!/usr/bin/python3
+"""Waybar controls for the five-minute Asahi AirDrop receiver."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+APP = Path.home() / ".local/share/obsidian-airdrop"
+STATE = Path(os.environ["XDG_RUNTIME_DIR"]) / "obsidian-airdrop"
+WINDOW = Path("/run/asahi-airdrop-window")
+DEVICE = Path("/sys/class/net/awdl0")
+FOLDER = Path.home() / "Downloads/AirDrop"
+
+
+def read(path):
+    try:
+        return path.read_text().strip()
+    except OSError:
+        return ""
+
+
+def alive(name):
+    pid = read(STATE / name)
+    return pid.isdecimal() and Path("/proc", pid).is_dir()
+
+
+def status():
+    seconds = 0
+    if alive("owner"):
+        phase = "starting"
+        deadline = read(WINDOW / "until")
+        if (STATE / "stop").exists() or (STATE / "closing").exists():
+            phase = "stopping"
+        elif alive("receiver") and DEVICE.exists() and deadline.isdecimal():
+            seconds = int(deadline) - int(time.time())
+            phase = "active" if seconds > 0 else "stopping"
+    elif WINDOW.exists() or DEVICE.exists():
+        phase = "unavailable"
+    else:
+        phase = "off"
+    return phase, seconds
+
+
+def display(phase, seconds):
+    label = {
+        "off": "Off · Click to receive for 5 minutes",
+        "starting": "Starting · Click to cancel",
+        "stopping": "Stopping · Restoring Wi-Fi",
+        "active": "Visible as Asahi MacBook Air · Click to stop",
+        "unavailable": "Radio already in use · Check Wi-Fi",
+    }[phase]
+    hint = "Right-click to open Downloads/AirDrop"
+    if phase == "off":
+        label += "\nRequires dock Ethernet and Wi-Fi · Wi-Fi briefly reconnects"
+    return {"text": f" {seconds // 60}:{seconds % 60:02}" if phase == "active" else "\u200b",
+            "tooltip": f"AirDrop\n{label}\n{hint}", "class": phase}
+
+
+def notify(message):
+    subprocess.run(["notify-send", "-a", "AirDrop", "AirDrop", message], check=False)
+
+
+def toggle():
+    phase, _ = status()
+    if phase in ("starting", "active"):
+        (STATE / "stop").touch(mode=0o600)
+        if phase == "starting":
+            notify("Cancelling startup. Dismiss the authentication prompt if it is still open.")
+    elif phase == "off":
+        if not (APP / ".local/SHA256SUMS").is_file():
+            return notify("Receiver missing. Run the AirDrop build and Waybar installer.")
+        if read(Path("/sys/class/net/enu1u1u2/carrier")) != "1":
+            return notify("Connect dock Ethernet first. Wi-Fi will reconnect twice.")
+        if read(Path("/sys/class/net/wld0/operstate")) != "up":
+            return notify("Connect Wi-Fi before starting AirDrop.")
+        session = ["--setenv=" + name for name in
+                   ("WAYLAND_DISPLAY", "DISPLAY", "XDG_CURRENT_DESKTOP", "HYPRLAND_INSTANCE_SIGNATURE")
+                   if os.environ.get(name)]
+        result = subprocess.run(["systemd-run", "--user", "--collect", "--quiet",
+                                 "--unit=obsidian-airdrop", "--service-type=exec",
+                                 *session, str(Path(__file__).resolve()), "session"])
+        if result.returncode:
+            notify("Could not start the AirDrop session. Check the user journal.")
+    elif phase == "unavailable":
+        notify("An existing AWDL interface or radio window needs attention.")
+
+
+def main(action):
+    if action == "bar":
+        previous = None
+        while True:
+            current = status()
+            if current != previous:
+                print(json.dumps(display(*current), ensure_ascii=False), flush=True)
+                previous = current
+            time.sleep(1)
+    elif action == "toggle":
+        toggle()
+    elif action == "open":
+        FOLDER.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.execlp("dolphin", "dolphin", str(FOLDER))
+    elif action == "session":
+        rc = subprocess.run([APP / "receive"]).returncode
+        if rc:
+            notify("Session ended early. Check Wi-Fi and the obsidian-airdrop user journal.")
+        return rc
+    else:
+        raise SystemExit("Use bar, toggle, or open.")
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1]))

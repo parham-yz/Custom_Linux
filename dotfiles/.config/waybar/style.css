@@ -69,3 +69,25 @@ window#waybar.empty #window, #window.empty,
 #custom-hermes { color: @accent; }
 #custom-hermes.attention { background: @hover; font-weight: 700; }
 #custom-hermes.offline { color: @danger; }
+
+#custom-airdrop {
+  color: @muted;
+  background-image: -gtk-recolor(url("airdrop-symbolic.svg"));
+  background-size: 17px 17px;
+  background-repeat: no-repeat;
+  background-position: 7px center;
+  padding: 0 7px 0 24px;
+  margin: 2px 0;
+}
+#custom-airdrop:hover { background-color: @hover; }
+#custom-airdrop.active { color: #80d5a1; font-weight: 700; }
+#custom-airdrop.unavailable { color: @danger; }
+@keyframes airdrop-pulse {
+  from { opacity: 0.4; }
+  to { opacity: 1; }
+}
+#custom-airdrop.starting, #custom-airdrop.stopping {
+  color: @accent;
+  animation: airdrop-pulse 850ms ease-in-out infinite alternate;
+}
+/* end AirDrop */

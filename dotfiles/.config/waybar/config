@@ -25,6 +25,7 @@
     "custom/activity",
     "custom/capture",
     "pulseaudio",
+    "custom/airdrop",
     "bluetooth",
     "network",
     "backlight",
@@ -125,6 +126,15 @@
     "tooltip-format": "Volume {volume}%\nClick: mute · Right click: audio settings\nScroll: adjust volume",
     "on-scroll-up": "obsidian-osd volume-up 5",
     "on-scroll-down": "obsidian-osd volume-down 5"
+  },
+  "custom/airdrop": {
+    "exec": "obsidian-airdrop bar",
+    "return-type": "json",
+    "restart-interval": 3,
+    "exec-on-event": false,
+    "on-click": "obsidian-airdrop toggle",
+    "on-click-right": "obsidian-airdrop open",
+    "tooltip": true
   },
   "bluetooth": {
     "format": "󰂯",
