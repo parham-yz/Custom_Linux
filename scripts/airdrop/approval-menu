@@ -1,0 +1,11 @@
+#!/usr/bin/bash
+set -eu
+last=""
+while [[ -s /run/asahi-airdrop-window/until ]] && (( $(date +%s) < $(cat /run/asahi-airdrop-window/until) )); do
+    id=$(makoctl list -j | jq -r '.[]|select(.app_name=="Omdrop" and (.actions|tostring|contains("Accept")) and (.actions|tostring|contains("Decline")))|.id' | head -1)
+    if [[ $id =~ ^[0-9]+$ && $last != "$id" ]]; then
+        last=$id
+        timeout 40 makoctl menu -n "$id" -- rofi -dmenu -no-custom -p "AirDrop · Check the sender in the notification" || true
+    fi
+    sleep 1
+done

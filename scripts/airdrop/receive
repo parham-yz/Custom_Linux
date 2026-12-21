@@ -1,0 +1,66 @@
+#!/usr/bin/bash
+# Keep the receiver and its temporary credentials in the desktop session.
+set -euo pipefail
+export PATH=/usr/bin:/usr/sbin:/bin LC_ALL=C PYTHONDONTWRITEBYTECODE=1
+umask 077
+here=$(cd "$(dirname "$0")" && pwd)
+cd "$here"
+[[ $EUID != 0 && $(uname -r) == 7.1.13-fairydust-usbc+ ]] || exit 1
+[[ -f .local/SHA256SUMS ]] || { echo 'Run ./build first.' >&2; exit 1; }
+for cmd in jq rofi notify-send makoctl pkexec nmcli iw ip flock; do
+    command -v "$cmd" >/dev/null || { echo "Missing $cmd" >&2; exit 1; }
+done
+(cd .local && sha256sum -c SHA256SUMS && ./omdrop-receiver --help >/dev/null)
+python3 -c 'import dbus, gi'
+[[ $(cat /sys/class/net/wld0/device/device) == 0x4433 ]]
+[[ $(cat /sys/class/net/enu1u1u2/carrier) == 1 ]] || { echo 'Connect dock Ethernet first.' >&2; exit 1; }
+if [[ ${1:-} == --check ]]; then
+    echo 'Receiver and prerequisites checked. No radio changes made.'
+    exit 0
+fi
+[[ $# == 0 ]] || exit 2
+window=/run/asahi-airdrop-window
+[[ ! -e $window && ! -e /sys/class/net/awdl0 ]] || { echo 'AirDrop is already active or needs cleanup.' >&2; exit 1; }
+dest=$HOME/Downloads/AirDrop
+mkdir -p "$dest"
+state=$(mktemp -d "${XDG_RUNTIME_DIR:?}/asahi-airdrop.XXXXXXXX")
+trap 'rm -rf -- "$state"' EXIT
+mkdir -p "$state/config/omdrop" "$state/keys"
+printf 'ask\n' > "$state/config/omdrop/receive-mode"
+printf 'never\n' > "$state/config/omdrop/open-links"
+echo 'Five-minute AirDrop test. Wi-Fi will briefly disconnect twice. Keep Ethernet connected.'
+# pkexec owns the radio for the whole window including rollback.
+pkexec "$here/radio" &
+radio=$!
+while [[ ! -s $window/until || ! -s $window/supervisor ]]; do
+    if ! kill -0 "$radio" 2>/dev/null; then wait "$radio"; exit 1; fi
+    sleep 1
+done
+until_epoch=$(cat "$window/until")
+[[ $until_epoch =~ ^[0-9]+$ ]]
+seconds=$((until_epoch - $(date +%s)))
+(( seconds > 0 && seconds <= 300 ))
+./approval-menu &
+menu=$!
+# Everyone mode. No Apple account or contact hashes.
+timeout "$seconds" python3 .local/ble-airdrop-adv.py --arm A --hashes 0000000000000000 \
+    --seconds "$seconds" > "$state/ble.log" 2>&1 &
+ble=$!
+XDG_CONFIG_HOME=$state/config timeout "$seconds" .local/omdrop-receiver \
+    --iface awdl0 --name 'Asahi MacBook Air' --keys "$state/keys" \
+    --outdir "$dest" --max-receive-percent 2 > "$state/receiver.log" 2>&1 &
+receiver=$!
+sleep 1
+if kill -0 "$receiver" 2>/dev/null; then
+    echo "Send to Asahi MacBook Air until $(date -d "@$until_epoch" +%T). Save location: $dest"
+else
+    echo 'Receiver failed. Waiting for the radio rollback.' >&2
+    tail -3 "$state/receiver.log" >&2
+fi
+rc=0
+wait "$radio" || rc=$?
+wait "$receiver" || { status=$?; [[ $status == 124 ]] || rc=$status; }
+wait "$menu" || true
+wait "$ble" || true
+echo "Successful uploads: $(grep -c 'POST /Upload HTTP/1.1" 200' "$state/receiver.log" || true)"
+exit "$rc"

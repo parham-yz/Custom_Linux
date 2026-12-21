@@ -1,0 +1,62 @@
+--- a/awdl-up
++++ b/awdl-up
+@@ -40 +40 @@
+-NMCONF=/etc/NetworkManager/conf.d/99-awdl-unmanaged.conf
++NMCONF=/run/NetworkManager/conf.d/99-awdl-trial.conf
+@@ -407,18 +407,10 @@
+-# NetworkManager randomises the Wi-Fi MAC for the pre-association scan and
+-# restores the permanent address when it associates, so a boot-time start lands
+-# inside that gap: this unit exited 5 there, the laptop came up with no awdl0,
+-# and the receiver crash-looped behind it for want of a link-local. Wait for the
+-# address to settle instead of refusing on the first look.
+-wait_permaddr(){
+-  local waited=0
+-  while ip -d link show "$STA" | grep -q permaddr; do
+-    [[ $waited -ge $WAIT_MAC ]] && return 1
+-    sleep 2; waited=$(( waited + 2 ))
+-  done
+-  [[ $waited -gt 0 ]] && log "$STA settled onto its permanent MAC after ${waited}s"
+-  return 0
+-}
+-if ! wait_permaddr; then
+-  log "$STA still on a randomised MAC after ${WAIT_MAC}s ($(ip -br link show "$STA")); refusing to derive an AWDL address from it"
+-  exit 5
+-fi
++# Fedora uses a stable, private address per network even after association.
++stable_link(){
++    nmcli -g GENERAL.STATE device show "$STA" | grep -q '^100 ' &&
++        [[ $(infra_channel) =~ ^[0-9]+$ ]] &&
++        [[ $(cat "/sys/class/net/$STA/address") == "$start_mac" ]]
++}
++start_mac=$(cat "/sys/class/net/$STA/address") || exit 5
++stable_link || exit 5
++sleep 3
++stable_link || exit 5
+@@ -447,0 +440 @@
++stable_link || exit 5
+--- a/awdl_schedule.py
++++ b/awdl_schedule.py
+@@ -18,0 +19 @@
++    'trial': lambda p, m: [44, p, 149, 0, 0, 0, 0, p, m, p, 149, p, 0, 0, 0, p],
+--- a/omdrop-broadcom.sh
++++ b/omdrop-broadcom.sh
+@@ -21 +21 @@
+-RUN=/run/awdl-discoverable
++RUN=/run/asahi-airdrop-window
+@@ -35 +35 @@
+-# stderr always; the file only when /run/awdl-discoverable exists and is ours
++# stderr always; the file only when /run/asahi-airdrop-window exists and is ours
+@@ -114 +114 @@
+-iovar_set(){ local out rc; dmesg -C
++iovar_set(){ local out rc
+@@ -213 +213 @@
+-  dmesg -C
++  local since=$(date "+%Y-%m-%d %H:%M:%S.%6N")
+@@ -220 +220 @@
+-  n=$(dmesg | awk '/awdl txstatus/' | grep -c 'tx_status=0x' || true)
++  n=$(dmesg --since "$since" | awk '/awdl txstatus/' | grep -c 'tx_status=0x' || true)
+--- a/awdl-peer-watch.py
++++ b/awdl-peer-watch.py
+@@ -81 +81 @@
+-DEGRADED = '/run/awdl-discoverable/peerop.degraded'
++DEGRADED = '/run/asahi-airdrop-window/peerop.degraded'

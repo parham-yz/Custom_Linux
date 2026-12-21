@@ -1,0 +1,72 @@
+#!/usr/bin/bash
+# Non-root, pinned, temporary build for the 2022 M2 Air.
+set -euo pipefail
+export PATH=/usr/bin:/usr/sbin:/bin LC_ALL=C
+here=$(cd "$(dirname "$0")" && pwd)
+release=7.1.13-fairydust-usbc+
+[[ $EUID != 0 && $(uname -r) == "$release" && $(uname -m) == aarch64 ]] ||
+    { echo "Run as a regular user on $release (aarch64)" >&2; exit 1; }
+echo "493847e1395c95c7b99d11a5416e51eeec0f37c144aca43420b509b4bb95efda  /boot/config-$release" | sha256sum -c -
+grep -Fxq '# CONFIG_MODVERSIONS is not set' "/boot/config-$release"
+[[ ! -e /sys/module/brcmfmac/parameters/awdl_trace ]]
+work=$(mktemp -d /tmp/asahi-airdrop-build.XXXXXXXX)
+trap 'rm -rf -- "$work"' EXIT
+cd "$work"
+out=$here/.local
+mkdir -p -m700 "$out"
+mkdir radio radio/settings
+linux=$work/linux
+awdl=$work/awdl
+kernel_commit=ce9f2eba72c061a50b2d790450e90af3439d8c24
+radio_commit=cbdd3d8a4654f9312b895e91a65d096656a34888
+pkg=omdrop-1.0.1-1-aarch64.pkg.tar.zst
+git init -q "$linux"
+git -C "$linux" remote add origin https://github.com/AsahiLinux/linux.git
+git -C "$linux" fetch --filter=blob:none --depth=1 origin "$kernel_commit"
+git -C "$linux" sparse-checkout init --no-cone
+cp "$here/kernel.sparse" "$linux/.git/info/sparse-checkout"
+git -C "$linux" checkout --detach FETCH_HEAD
+git init -q "$awdl"
+git -C "$awdl" fetch --depth=1 https://github.com/netmojo-systems/omdrop-awdl.git "$radio_commit"
+git -C "$awdl" checkout --detach FETCH_HEAD
+curl -fLSs --retry 2 -o "$pkg" "https://github.com/netmojo-systems/omdrop-plugin/releases/download/v1.0.1/$pkg"
+[[ $(git -C "$linux" rev-parse HEAD) == "$kernel_commit" ]]
+[[ $(git -C "$awdl" rev-parse HEAD) == "$radio_commit" ]]
+echo "90d5fe642e1c2630997698f39aef466b214b460d8eb5bdb80239043ec3e4ab52  $pkg" | sha256sum -c -
+tar xf "$pkg" usr/lib/omdrop-core/omdrop-receiver
+cp "/boot/config-$release" "$linux/.config"
+make -C "$linux" olddefconfig
+make -C "$linux" -j3 modules_prepare
+[[ $(cat "$linux/include/config/kernel.release") == "$release" ]]
+# No symbol CRCs on this kernel. Supply modpost with the actual exported
+# names of the kernel and the two external dependencies used by brcmfmac.
+awk '$3~/^__ksymtab_/ && ($4=="" || $4=="[cfg80211]" || $4=="[mmc_core]"){
+    m=$4; gsub(/[][]/,"",m)
+    print "0x00000000\t" substr($3,11) "\t" (m?m:"vmlinux") "\tEXPORT_SYMBOL\t"
+}' /proc/kallsyms > "$linux/Module.symvers"
+cp -r "$awdl/kernel" patched
+for p in "$awdl"/patches/{000[1-9],001[5-9]}*.patch; do
+    patch -d patched -p1 --batch --fuzz=0 < "$p"
+done
+module=$work/patched/drivers/net/wireless/broadcom/brcm80211
+printf 'obj-m += brcmfmac/\nobj-m += brcmutil/\n' > "$module/Makefile"
+make -C "$linux" -j4 M="$module" modules
+cp "$module/brcmfmac/brcmfmac.ko" radio/
+[[ $(modinfo -F vermagic radio/brcmfmac.ko) == "$(modinfo -F vermagic brcmfmac)" ]]
+# WCC is auto-loaded from the existing kernel. Its machine code must match.
+objcopy -O binary -j .text "$(modinfo -n brcmfmac_wcc)" stock.text
+objcopy -O binary -j .text "$module/brcmfmac/wcc/brcmfmac-wcc.ko" new.text
+cmp stock.text new.text
+cp "$awdl"/userspace/{awdl-up,omdrop-discoverable,omdrop-broadcom.sh,*.py} radio/
+patch -d radio -p1 --batch --fuzz=0 < "$here/fedora.patch"
+rustc --edition=2021 -O "$awdl/userspace/helper/src/main.rs" -o radio/omdrop-awdl-helper
+strip radio/omdrop-awdl-helper
+echo 6 > radio/settings/master-chan
+echo trial > radio/settings/chan-shape
+python3 radio/awdl_schedule.py check 48 6 trial 48
+tar cf radio.tar -C radio .
+install -m600 radio.tar "$out/"
+install -m700 usr/lib/omdrop-core/omdrop-receiver "$out/"
+install -m600 radio/{ble-airdrop-adv,awdl_identity,awdl_plist}.py "$out/"
+(cd "$out" && sha256sum radio.tar omdrop-receiver *.py > SHA256SUMS)
+echo "Prepared $out"

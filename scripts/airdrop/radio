@@ -1,0 +1,95 @@
+#!/usr/bin/bash
+set -euo pipefail
+export PATH=/usr/bin:/usr/sbin LC_ALL=C PYTHONDONTWRITEBYTECODE=1
+umask 022
+[[ $EUID = 0 && $(uname -r) == 7.1.13-fairydust-usbc+ ]]
+[[ $(cat /sys/class/net/wld0/device/device) == 0x4433 ]]
+[[ ! -e /sys/module/brcmfmac/parameters/awdl_trace && -d /sys/module/brcmfmac_wcc ]]
+[[ -e /sys/class/net/wld0 && ! -e /sys/class/net/awdl0 && ! -e /run/asahi-airdrop-window ]]
+[[ $(cat /sys/class/net/enu1u1u2/carrier) = 1 ]]
+ip route show default | grep -q 'dev enu1u1u2 '
+nm=/run/NetworkManager/conf.d/99-awdl-trial.conf
+[[ ! -e $nm && ! -L $nm ]]
+profile=$(nmcli -g GENERAL.CON-UUID device show wld0)
+[[ $profile =~ ^[0-9a-f-]{36}$ ]]
+# Stage a private copy before executing any of the bundled helpers.
+src=$(dirname "$(readlink -f "$0")")/.local
+stage=$(mktemp -d /run/asahi-airdrop.XXXXXXXX)
+trap 'rm -rf -- "$stage"' EXIT
+cd "$stage"
+expected=$(awk '$2=="radio.tar" {print $1}' "$src/SHA256SUMS")
+[[ $expected =~ ^[0-9a-f]{64}$ ]]
+cp "$src/radio.tar" .
+echo "$expected  radio.tar" | sha256sum -c -
+tar xf radio.tar --no-same-owner
+export OMDROP_CONF="$stage/settings"
+[[ $(modinfo -F vermagic ./brcmfmac.ko) == "$(modinfo -F vermagic brcmfmac)" ]]
+stock=$(sha256sum /sys/module/brcmfmac/notes/.note.gnu.build-id)
+wifi_ready() {
+    for ((i=0;i<45;i++)); do
+        if nmcli -g GENERAL.STATE device show wld0 2>/dev/null | grep -q '^100'; then echo 'Wi-Fi connected'; return 0; fi
+        if ((i==5)); then
+            nmcli -w 20 connection up uuid "$profile" ifname wld0 || true
+        fi
+        sleep 1
+    done
+    echo 'Wi-Fi has not reconnected yet'
+    return 1
+}
+restore() {
+    result=$?
+    trap - EXIT
+    trap '' HUP TERM INT
+    set +e
+    echo 'Closing AirDrop and restoring stock Wi-Fi'
+    if [[ -d /run/asahi-airdrop-window ]]; then timeout 25 ./omdrop-discoverable stop; fi
+    if [[ -e /sys/class/net/awdl0 ]]; then
+        timeout 10 python3 ./brcm_iovar.py -i awdl0 set awdl 00000000
+        sleep 2
+        timeout 10 python3 ./brcm_iovar.py -i awdl0 awdl-if destroy
+        sleep 2
+    fi
+    if [[ -e /sys/module/brcmfmac/parameters/awdl_trace ]]; then
+        nmcli -w 6 device disconnect wld0 >/dev/null 2>&1
+        sleep 1
+        rmmod brcmfmac_wcc
+        rmmod brcmfmac
+    fi
+    unlink "$nm"
+    nmcli general reload conf
+    modprobe brcmfmac
+    modprobe brcmfmac_wcc
+    cd /
+    rm -rf -- "$stage" /run/asahi-airdrop-window
+    if [[ $(sha256sum /sys/module/brcmfmac/notes/.note.gnu.build-id) != "$stock" ]]; then
+        echo 'Original driver could not be verified. Reboot to restore Wi-Fi.' >&2
+        exit 10
+    fi
+    wifi_ready || result=11
+    echo "Stock driver restored. Trial result $result"
+    exit "$result"
+}
+# Prevent another run from owning this window during setup and rollback.
+exec 7>/run/asahi-airdrop.lock
+flock -n 7 || exit 1
+mkdir -p /run/NetworkManager/conf.d
+printf '[device-awdl-trial]\nmatch-device=interface-name:awdl0\nmanaged=0\n' > "$nm"
+trap restore EXIT
+trap 'exit 130' HUP TERM INT
+nmcli general reload conf
+nmcli -w 8 device disconnect wld0
+sleep 1
+rmmod brcmfmac_wcc
+rmmod brcmfmac
+insmod ./brcmfmac.ko
+modprobe brcmfmac_wcc
+[[ -e /sys/module/brcmfmac/parameters/awdl_trace ]]
+echo 'AWDL driver loaded'
+wifi_ready
+timeout 65 ./awdl-up
+timeout 170 ./omdrop-discoverable start 300
+echo 'AirDrop radio ready'
+for ((s=0;s<300;s++)); do
+    [[ -s /run/asahi-airdrop-window/until ]] || break
+    sleep 1
+done
